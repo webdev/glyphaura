@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SDF Lab — playful text effect tool</title>
+<link rel="stylesheet" href="styles.css?v=11" />
+</head>
+<body>
+
+<div id="app">
+
+  <!-- ============== TOPBAR ============== -->
+  <header id="topbar">
+    <div class="brand">
+      <span class="brand-mark"><canvas id="brand-canvas"></canvas></span>
+      <span>SDF&nbsp;Lab</span>
+      <span class="brand-sub">v0.4 · alpha</span>
+    </div>
+
+    <div class="topbar-spacer"></div>
+
+    <div class="text-bar" data-screen-label="Text bar">
+      <span class="text-bar-label">Text</span>
+      <input id="text-input" type="text" value="EFFECT" maxlength="24" spellcheck="false" />
+      <select id="font-select" title="Font"></select>
+    </div>
+
+    <button class="btn ghost sm" id="export-png" onclick="document.querySelector('[data-tool=png]').click()">↓ PNG</button>
+    <button class="btn primary sm" id="share-btn">↗ Share</button>
+  </header>
+
+  <!-- ============== LEFT PANEL ============== -->
+  <aside id="left-panel" class="panel">
+
+    <!-- LLM summon -->
+    <div class="panel-section">
+      <div class="summon">
+        <div class="summon-title">
+          <span class="sparkle">✦</span>
+          Summon a layer
+        </div>
+        <div class="summon-sub">Describe a vibe — get four SDF stacks to pick from.</div>
+        <textarea id="summon-input" placeholder="something haunted, dripping, a little radioactive…"></textarea>
+        <div class="summon-suggestions">
+          <span class="summon-tag">on fire</span>
+          <span class="summon-tag">sweating</span>
+          <span class="summon-tag">overgrown jungle</span>
+          <span class="summon-tag">cursed VHS</span>
+          <span class="summon-tag">holo card</span>
+          <span class="summon-tag">jelly bounce</span>
+        </div>
+        <div class="summon-actions">
+          <span class="summon-status" id="summon-status"><span class="dot"></span>READY</span>
+          <button class="btn primary sm" id="summon-btn">Summon ✦</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Library -->
+    <div class="panel-section scroll" data-screen-label="Effect library">
+      <div class="panel-title">
+        <h3>Effect library</h3>
+      </div>
+      <div class="lib-filter" id="lib-filter"></div>
+      <div class="lib-grid" id="lib-grid"></div>
+    </div>
+  </aside>
+
+  <!-- ============== STAGE / CANVAS ============== -->
+  <main id="stage" data-screen-label="Canvas">
+    <canvas id="glCanvas"></canvas>
+
+    <!-- Top-left HUD -->
+    <div class="stage-hud tl">
+      <div class="hud-pill"><span class="dot"></span>SDF · <span style="color:var(--ink)">1024²</span></div>
+      <div class="hud-pill" style="background:var(--ink);color:var(--paper);border-color:var(--ink)">
+        <span style="font-family:var(--font-display);font-weight:800;font-stretch:75%;letter-spacing:-0.04em;font-size:13px">3 layers</span>
+      </div>
+    </div>
+
+    <!-- Top-right HUD: tools -->
+    <div class="stage-hud tr">
+      <div class="hud-tools">
+        <button class="hud-tool active" data-tool="select" title="Select">⤧</button>
+        <button class="hud-tool" data-tool="reset" title="Reset transform">↺</button>
+        <button class="hud-tool" data-tool="png" title="Download PNG">↓</button>
+        <button class="hud-tool" data-tool="copy" title="Copy shader code">{}</button>
+      </div>
+    </div>
+
+    <!-- Bottom-left HUD: hint -->
+    <div class="stage-hud bl">
+      <div class="hud-pill" style="background:var(--paper-2)">
+        drag to pan · scroll to zoom · ⤬ to reset
+      </div>
+    </div>
+
+    <!-- Scrubber -->
+    <div class="scrubber-wrap">
+      <button id="play-btn" class="play">⏸</button>
+      <input id="scrubber" class="scrubber" type="range" min="0" max="20" step="0.01" value="0" />
+      <span class="scrubber-time" id="scrub-time">0.0s</span>
+      <select id="speed-select" class="mini-select">
+        <option value="0.25">0.25×</option>
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="2">2×</option>
+        <option value="4">4×</option>
+      </select>
+    </div>
+  </main>
+
+  <!-- ============== RIGHT PANEL ============== -->
+  <aside id="right-panel" class="panel">
+    <div class="panel-section" style="padding-bottom:10px">
+      <div class="panel-title">
+        <h3>Layer stack</h3>
+        <span class="count"><span id="layer-count">0</span> · top → bottom</span>
+      </div>
+    </div>
+    <div class="panel-section scroll" data-screen-label="Layers" style="padding-top:0;flex:1">
+      <div class="layer-list" id="layer-stack"></div>
+    </div>
+  </aside>
+
+  <!-- ============== GALLERY ============== -->
+  <section id="gallery" data-screen-label="Preset gallery">
+    <div class="gallery-head">
+      <h3>Preset Gallery</h3>
+      <div class="gallery-tabs">
+        <button class="active">Featured</button>
+        <button>Yours</button>
+        <button>Community</button>
+      </div>
+    </div>
+    <div class="gallery-strip" id="gallery-strip"></div>
+  </section>
+
+</div>
+
+<!-- ============ SUMMON MODAL ============ -->
+<div id="summon-modal" data-screen-label="AI variant gallery">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="modal-title">✦ Pick a variant</span>
+      <span class="modal-prompt" id="modal-prompt"></span>
+      <button class="x" id="modal-close">✕</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+
+<!-- error -->
+<div id="error-overlay"></div>
+
+<!-- ============ Shaders (vertex + fragments) ============ -->
+<script>
+  // include shader sources via fetch — but we'll inline via include
+</script>
+<script>
+// Inline-include shaders.html script tags by fetching and re-inserting into the DOM head
+fetch('shaders.html?v=11').then(r => r.text()).then(t => {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = t;
+  tmp.querySelectorAll('script').forEach(s => {
+    const ns = document.createElement('script');
+    ns.id = s.id;
+    ns.type = s.type || 'text/plain';
+    ns.textContent = s.textContent;
+    document.head.appendChild(ns);
+  });
+  // After shaders loaded, load app
+  const a = document.createElement('script'); a.src = 'effects.js?v=11';
+  a.onload = () => { const b = document.createElement('script'); b.src = 'app.js?v=11'; document.body.appendChild(b); };
+  document.body.appendChild(a);
+});
+</script>
+</body>
+</html>

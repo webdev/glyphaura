@@ -1,0 +1,1325 @@
+<!-- ======================================================================
+  SDF LAB — Shader Library
+  All shaders sample u_sdf (signed distance field, 0.5 = boundary).
+  Common uniforms: u_sdf, u_time, u_resolution, u_mouse, u_offset, u_scale, u_opacity
+  ====================================================================== -->
+
+<!-- Vertex (with transform) -->
+<script id="vs-quad" type="x-shader/x-vertex">
+attribute vec2 a_position;
+varying vec2 v_uv;
+uniform vec2 u_offset;
+uniform float u_scale;
+void main() {
+  vec2 pos = a_position * u_scale + u_offset;
+  v_uv = a_position * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
+}
+</script>
+
+<!-- ======================== JFA pipeline ======================== -->
+<script id="fs-jfa-seed" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_bitmap;
+uniform vec2 u_resolution;
+void main() {
+  float center = texture2D(u_bitmap, v_uv).r;
+  vec2 texel = 1.0 / u_resolution;
+  float top = texture2D(u_bitmap, v_uv + vec2(0.0, texel.y)).r;
+  float bot = texture2D(u_bitmap, v_uv - vec2(0.0, texel.y)).r;
+  float lft = texture2D(u_bitmap, v_uv - vec2(texel.x, 0.0)).r;
+  float rgt = texture2D(u_bitmap, v_uv + vec2(texel.x, 0.0)).r;
+  bool boundary = false;
+  if (center > 0.5) boundary = (top<0.5||bot<0.5||lft<0.5||rgt<0.5);
+  else boundary = (top>0.5||bot>0.5||lft>0.5||rgt>0.5);
+  if (boundary) gl_FragColor = vec4(v_uv * u_resolution, 1.0, 0.0);
+  else gl_FragColor = vec4(-1.0, -1.0, 0.0, 0.0);
+}
+</script>
+
+<script id="fs-jfa-step" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_input;
+uniform vec2 u_resolution;
+uniform float u_stepSize;
+void main() {
+  vec2 pixelCoord = v_uv * u_resolution;
+  vec4 best = texture2D(u_input, v_uv);
+  float bestDist = 1e10;
+  if (best.x >= 0.0) bestDist = distance(pixelCoord, best.xy);
+  for (int y=-1;y<=1;y++) for (int x=-1;x<=1;x++) {
+    if (x==0 && y==0) continue;
+    vec2 sampleUV = v_uv + vec2(float(x), float(y)) * u_stepSize / u_resolution;
+    if (sampleUV.x<0.0||sampleUV.x>1.0||sampleUV.y<0.0||sampleUV.y>1.0) continue;
+    vec4 s = texture2D(u_input, sampleUV);
+    if (s.x < 0.0) continue;
+    float d = distance(pixelCoord, s.xy);
+    if (d < bestDist) { bestDist = d; best = s; }
+  }
+  gl_FragColor = best;
+}
+</script>
+
+<script id="fs-jfa-distance" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_jfa;
+uniform sampler2D u_bitmap;
+uniform vec2 u_resolution;
+uniform float u_maxDist;
+void main() {
+  vec4 jfa = texture2D(u_jfa, v_uv);
+  vec2 pixelCoord = v_uv * u_resolution;
+  float d = 1.0;
+  if (jfa.x >= 0.0) d = distance(pixelCoord, jfa.xy) / u_maxDist;
+  float inside = texture2D(u_bitmap, v_uv).r;
+  float sign = inside > 0.5 ? -1.0 : 1.0;
+  float sdf = clamp(0.5 + sign * d * 0.5, 0.0, 1.0);
+  gl_FragColor = vec4(sdf, sdf, sdf, 1.0);
+}
+</script>
+
+<!-- ============================================================
+  Common noise helpers — included in shaders that need them
+  ============================================================ -->
+<script id="lib-noise" type="x-noise">
+vec3 mod289_3(vec3 x) { return x - floor(x * (1.0/289.0)) * 289.0; }
+vec2 mod289_2(vec2 x) { return x - floor(x * (1.0/289.0)) * 289.0; }
+vec3 permute_(vec3 x) { return mod289_3(((x*34.0)+1.0)*x); }
+float snoise(vec2 v) {
+  const vec4 C = vec4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);
+  vec2 i = floor(v + dot(v, C.yy));
+  vec2 x0 = v - i + dot(i, C.xx);
+  vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+  vec4 x12 = x0.xyxy + C.xxzz; x12.xy -= i1;
+  i = mod289_2(i);
+  vec3 p = permute_(permute_(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
+  vec3 m = max(0.5 - vec3(dot(x0,x0), dot(x12.xy,x12.xy), dot(x12.zw,x12.zw)), 0.0);
+  m = m*m; m = m*m;
+  vec3 x = 2.0 * fract(p * C.www) - 1.0;
+  vec3 h = abs(x) - 0.5;
+  vec3 ox = floor(x + 0.5);
+  vec3 a0 = x - ox;
+  m *= 1.79284291400159 - 0.85373472095314 * (a0*a0 + h*h);
+  vec3 g;
+  g.x = a0.x * x0.x + h.x * x0.y;
+  g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+  return 130.0 * dot(m, g);
+}
+float fbm(vec2 p) {
+  float v = 0.0; float a = 0.5;
+  for (int i = 0; i < 5; i++) { v += a * snoise(p); p *= 2.02; a *= 0.5; }
+  return v;
+}
+float hash21(vec2 p) { p = fract(p*vec2(123.34, 456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+</script>
+
+<!-- ======================================================================
+  EFFECT: Solid Fill (simple base layer)
+  ====================================================================== -->
+<script id="fs-fx-fill" type="x-shader/x-fragment">
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform vec3 u_color;
+uniform float u_softness;
+uniform float u_opacity;
+void main() {
+  float d = texture2D(u_sdf, v_uv).r - 0.5;
+  float a = 1.0 - smoothstep(-u_softness, u_softness, d);
+  gl_FragColor = vec4(u_color, a * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  FIRE FLUID SIM — multi-pass passes
+  ping-pong'd FBOs hold:
+    sim.r = density (fuel/smoke)
+    sim.g = temperature (drives buoyancy + color)
+    sim.b = velocity.x
+    sim.a = velocity.y
+  ====================================================================== -->
+
+<!-- Pass 1: inject fuel + heat from the SDF surface, decay everything else.
+     Runs every frame; reads previous sim state. -->
+<script id="fs-fire-inject" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sim;     // previous frame
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_dt;
+uniform float u_heat;        // 0..2 user heat
+float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+void main() {
+  vec4 s = texture2D(u_sim, v_uv);
+
+  float sdf = texture2D(u_sdf, v_uv).r - 0.5;
+  // Inject in a band along glyph EDGE (where flames live), strongest at top
+  float edgeBand = exp(-pow(sdf * 80.0, 2.0));
+  // top-of-glyph bias: more emission where there's text below this row
+  float belowText = 0.0;
+  for (int i = 1; i <= 6; i++) {
+    float dy = float(i) * 0.006;
+    if (texture2D(u_sdf, vec2(v_uv.x, v_uv.y - dy)).r < 0.5) belowText += 0.18;
+  }
+  float seedJitter = 0.7 + 0.6 * hash21(floor(v_uv * 200.0) + floor(u_time * 8.0));
+  float inject = edgeBand * (0.5 + belowText * 1.6) * u_heat * seedJitter;
+
+  // additive injection — let density/temp advect freely after being seeded
+  s.r += inject * 0.8 * u_dt * 60.0;
+  s.g += inject * 1.2 * u_dt * 60.0;
+
+  // strong upward kick at injection sites — set velocity to rise
+  vec2 kick = vec2((hash21(v_uv * 50.0 + u_time) - 0.5) * 0.5, 3.0);
+  s.b += kick.x * inject;
+  s.a += kick.y * inject;
+
+  gl_FragColor = s;
+}
+</script>
+
+<!-- Pass 2: advect (semi-Lagrangian) + buoyancy. Reads pass-1 output. -->
+<script id="fs-fire-advect" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sim;     // post-inject sim
+uniform float u_dt;
+uniform float u_buoyancy;    // 0..3
+uniform vec2 u_simRes;
+void main() {
+  vec4 here = texture2D(u_sim, v_uv);
+  vec2 vel = vec2(here.b, here.a);
+
+  // Trace velocity backward → semi-Lagrangian advection
+  vec2 prev = v_uv - vel * u_dt;
+  vec4 sBack = texture2D(u_sim, clamp(prev, vec2(0.001), vec2(0.999)));
+
+  vec4 advected = sBack;
+  // Light damping on velocity
+  advected.b *= 0.992;
+  advected.a *= 0.992;
+
+  // Buoyancy: hot fluid rises (positive y = up in v_uv space).
+  // Density slightly weighs the fluid down so cold smoke falls behind.
+  float buoy = (advected.g * 4.0 - advected.r * 0.4) * u_buoyancy * u_dt;
+  advected.a += buoy;
+
+  // Horizontal turbulence from temperature gradient
+  float dTx = advected.g - texture2D(u_sim, v_uv + vec2(1.5/u_simRes.x, 0.0)).g;
+  advected.b += dTx * 18.0 * u_dt;
+
+  // Density + temperature dissipation (per second; *= 60 because dt is in seconds @60fps ≈ 1/60)
+  advected.r = max(advected.r - 0.20 * u_dt, 0.0);
+  advected.g = max(advected.g - 0.55 * u_dt, 0.0);
+
+  // Clamp velocity for stability
+  advected.b = clamp(advected.b, -8.0, 8.0);
+  advected.a = clamp(advected.a, -8.0, 8.0);
+  advected.g = min(advected.g, 3.5);
+  advected.r = min(advected.r, 1.5);
+
+  gl_FragColor = advected;
+}
+</script>
+
+<!-- Pass 3: vorticity confinement.
+     curl = dvy/dx - dvx/dy
+     force = ε * normalize(grad |curl|) × curl  (here in 2D: perpendicular)
+     This re-injects detail lost to numerical dissipation. -->
+<script id="fs-fire-vort" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sim;
+uniform float u_dt;
+uniform float u_curl;        // 0..1
+uniform vec2 u_simRes;
+void main() {
+  vec2 e = 1.0 / u_simRes;
+  vec4 here = texture2D(u_sim, v_uv);
+  // sample neighbors
+  float vyR = texture2D(u_sim, v_uv + vec2(e.x, 0.0)).a;
+  float vyL = texture2D(u_sim, v_uv - vec2(e.x, 0.0)).a;
+  float vxU = texture2D(u_sim, v_uv + vec2(0.0, e.y)).b;
+  float vxD = texture2D(u_sim, v_uv - vec2(0.0, e.y)).b;
+  float curl = (vyR - vyL) - (vxU - vxD);
+
+  // gradient of |curl|
+  float cR = abs(((texture2D(u_sim, v_uv + vec2(2.0*e.x, 0.0)).a) - (texture2D(u_sim, v_uv).a)) - ((texture2D(u_sim, v_uv + vec2(e.x, e.y)).b) - (texture2D(u_sim, v_uv + vec2(e.x, -e.y)).b)));
+  float cL = abs(((texture2D(u_sim, v_uv).a) - (texture2D(u_sim, v_uv - vec2(2.0*e.x, 0.0)).a)) - ((texture2D(u_sim, v_uv - vec2(e.x, -e.y)).b) - (texture2D(u_sim, v_uv - vec2(e.x, e.y)).b)));
+  float cU = abs(((texture2D(u_sim, v_uv + vec2(e.x, e.y)).a) - (texture2D(u_sim, v_uv - vec2(e.x, e.y)).a)) - ((texture2D(u_sim, v_uv + vec2(0.0, 2.0*e.y)).b) - (texture2D(u_sim, v_uv).b)));
+  float cD = abs(((texture2D(u_sim, v_uv + vec2(e.x, -e.y)).a) - (texture2D(u_sim, v_uv - vec2(e.x, -e.y)).a)) - ((texture2D(u_sim, v_uv).b) - (texture2D(u_sim, v_uv - vec2(0.0, 2.0*e.y)).b)));
+  vec2 g = vec2(cR - cL, cU - cD);
+  float gl = length(g) + 1e-5;
+  vec2 N = g / gl;
+
+  // 2D vorticity force perpendicular to gradient
+  vec2 force = vec2(N.y, -N.x) * curl * u_curl * 30.0;
+  here.b += force.x * u_dt;
+  here.a += force.y * u_dt;
+
+  gl_FragColor = here;
+}
+</script>
+
+<!-- Render pass: read final sim, output color with blackbody ramp -->
+<script id="fs-fire-render" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sim;       // r=density g=temp b=vx a=vy from fluid sim
+uniform sampler2D u_sdf;
+uniform float u_opacity;
+uniform float u_heat;
+uniform float u_buoyancy;
+uniform float u_curl;
+uniform float u_emberDensity;
+uniform vec3  u_baseColor;
+uniform vec3  u_tipColor;
+uniform float u_time;
+uniform vec2  u_resolution;
+
+float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+
+// Approximated blackbody emission ramp (T in 0..1)
+vec3 blackbody(float T) {
+  T = clamp(T, 0.0, 1.0);
+  if (T < 0.25)      return mix(vec3(0.04, 0.0, 0.0),  vec3(0.85, 0.10, 0.0),  T / 0.25);
+  else if (T < 0.55) return mix(vec3(0.85, 0.10, 0.0), vec3(1.0, 0.55, 0.05),  (T - 0.25) / 0.30);
+  else if (T < 0.80) return mix(vec3(1.0, 0.55, 0.05), vec3(1.0, 0.95, 0.55),  (T - 0.55) / 0.25);
+  else               return mix(vec3(1.0, 0.95, 0.55), vec3(1.0, 1.0, 1.05),   (T - 0.80) / 0.20);
+}
+
+float sdHere(vec2 p) { return texture2D(u_sdf, p).r - 0.5; }
+
+void main() {
+  // Sample fluid sim. Box-blur a few taps to hide low-res sim grid.
+  vec4 s00 = texture2D(u_sim, v_uv);
+  vec4 s10 = texture2D(u_sim, v_uv + vec2( 0.0030, 0.0));
+  vec4 s11 = texture2D(u_sim, v_uv + vec2(-0.0030, 0.0));
+  vec4 s20 = texture2D(u_sim, v_uv + vec2(0.0,  0.0030));
+  vec4 s21 = texture2D(u_sim, v_uv + vec2(0.0, -0.0030));
+  vec4 s   = (s00 * 2.0 + s10 + s11 + s20 + s21) / 6.0;
+  float density = s.r;
+  float temp    = s.g;
+
+  float dHere = sdHere(v_uv);
+  float fill  = 1.0 - smoothstep(-0.005, 0.005, dHere);
+
+  // Heat = simulated temperature. Sim runs at ~SIM_RES per tick;
+  // typical equilibrium: temp ranges 0..3 over hot regions. Map to 0..1.
+  float heat = clamp(temp * 0.65, 0.0, 1.4);
+
+  // Color via blackbody. Tint pulls cool zones toward user base color.
+  float T = pow(clamp(heat, 0.0, 1.0), 0.7);
+  vec3 bb = blackbody(T);
+  vec3 hotColor = mix(bb, mix(u_baseColor, u_tipColor, T), 0.18);
+
+  // Cooler smoke — desaturated, slightly warm
+  vec3 smokeColor = vec3(0.18, 0.16, 0.14);
+
+  // Mix: hot zones glow, cooler density looks like dark smoke
+  float hotMix = smoothstep(0.05, 0.45, heat);
+  vec3 fluidColor = mix(smokeColor, hotColor, hotMix);
+
+  // Charred glyph beneath flames
+  float edgeGlow = exp(-pow(dHere * 60.0, 2.0)) * heat * 1.2;
+  vec3 charred = mix(vec3(0.03, 0.015, 0.005), vec3(0.55, 0.18, 0.04), edgeGlow);
+  vec3 color = mix(fluidColor, charred, fill);
+
+  // ---------------- EMBERS ----------------
+  // Spawn from grid cells; gated by simulated heat
+  float embers = 0.0;
+  if (u_emberDensity > 0.0) {
+    float aspect = u_resolution.x / max(u_resolution.y, 1.0);
+    vec2 auv = vec2(v_uv.x * aspect, v_uv.y);
+    vec2 cellCount = vec2(70.0, 100.0);
+    vec2 g = floor(auv * cellCount);
+    float h = hash21(g);
+    if (h < u_emberDensity * 0.10) {
+      float speed = 0.35 + h * 0.6;
+      float life = fract(u_time * speed + h * 9.0);
+      vec2 cellUV = fract(auv * cellCount);
+      vec2 emberPos = vec2(0.5 + (h - 0.5) * 0.5, life * 1.2);
+      float ed = distance(cellUV, emberPos);
+      float gate = smoothstep(0.05, 0.5, heat + density * 0.5);
+      embers = (1.0 - smoothstep(0.0, 0.2, ed)) * (1.0 - life) * gate;
+    }
+  }
+  color += vec3(1.0, 0.6, 0.15) * embers * 2.0;
+
+  // Alpha: combine flame body (density+heat), charred fill, embers
+  // Heat-driven core is more opaque; pure smoke is semi-transparent
+  float bodyAlpha = smoothstep(0.02, 0.5, density * 0.9 + heat * 1.0);
+  float alpha = max(max(bodyAlpha, fill), embers);
+
+  gl_FragColor = vec4(color, clamp(alpha, 0.0, 1.0) * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Fire 🔥 — single-pass fallback (low quality)
+  ====================================================================== -->
+<script id="fs-fx-fire" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform vec2 u_resolution;
+uniform float u_opacity;
+uniform float u_heat;          // 0..2  flame height
+uniform float u_flicker;       // 0..3  flicker speed
+uniform float u_emberDensity;  // 0..1  embers
+uniform vec3  u_baseColor;     // bottom of flame
+uniform vec3  u_tipColor;      // tip color
+vec3 mod289_3(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec2 mod289_2(vec2 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec3 permute_(vec3 x){return mod289_3(((x*34.0)+1.0)*x);}
+float snoise(vec2 v){const vec4 C=vec4(0.211324865405187,0.366025403784439,-0.577350269189626,0.024390243902439);vec2 i=floor(v+dot(v,C.yy));vec2 x0=v-i+dot(i,C.xx);vec2 i1=(x0.x>x0.y)?vec2(1.0,0.0):vec2(0.0,1.0);vec4 x12=x0.xyxy+C.xxzz;x12.xy-=i1;i=mod289_2(i);vec3 p=permute_(permute_(i.y+vec3(0.0,i1.y,1.0))+i.x+vec3(0.0,i1.x,1.0));vec3 m=max(0.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.0);m=m*m;m=m*m;vec3 x=2.0*fract(p*C.www)-1.0;vec3 h=abs(x)-0.5;vec3 ox=floor(x+0.5);vec3 a0=x-ox;m*=1.79284291400159-0.85373472095314*(a0*a0+h*h);vec3 g;g.x=a0.x*x0.x+h.x*x0.y;g.yz=a0.yz*x12.xz+h.yz*x12.yw;return 130.0*dot(m,g);}
+float fbm(vec2 p){float v=0.0;float a=0.5;for(int i=0;i<5;i++){v+=a*snoise(p);p*=2.02;a*=0.5;}return v;}
+float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+
+void main() {
+  float sdf = texture2D(u_sdf, v_uv).r;
+  float d = sdf - 0.5;
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+
+  // Sample SDF above pixel for plume (text reads top->bottom heat rises)
+  vec2 plumeUV = v_uv - vec2(0.0, -u_heat * 0.04);
+  // Distort with noise — flames rise upward (negative y here means upward in flipped space)
+  float t = u_time * (1.5 + u_flicker);
+  float n1 = fbm(v_uv * vec2(8.0, 4.0) + vec2(0.0, -t));
+  float n2 = fbm(v_uv * vec2(20.0, 12.0) + vec2(t*0.5, -t*1.5)) * 0.5;
+  vec2 distort = vec2(n1*0.04, -abs(n2)*0.06*u_heat);
+  float sdfAbove = texture2D(u_sdf, v_uv + distort).r - 0.5;
+
+  // Heat field — strongest just above text, decaying upward
+  float heat = 1.0 - smoothstep(-0.02, 0.18 * u_heat, sdfAbove);
+  heat = pow(heat, 1.6);
+  heat *= 0.6 + 0.4 * fbm(v_uv * 6.0 + vec2(0.0, -t*2.0));
+
+  vec3 fireCol = mix(u_baseColor, u_tipColor, pow(1.0 - heat, 1.5));
+  fireCol = mix(vec3(1.0, 0.95, 0.6), fireCol, smoothstep(0.6, 0.95, 1.0 - heat) * 0.0 + (1.0 - heat));
+  // White-hot inner core
+  fireCol += vec3(1.0, 0.9, 0.4) * smoothstep(0.6, 1.0, heat);
+
+  // Embers
+  float embers = 0.0;
+  if (u_emberDensity > 0.0) {
+    vec2 g = floor(v_uv * vec2(60.0, 80.0));
+    float h = hash21(g);
+    if (h < u_emberDensity * 0.05) {
+      vec2 lp = fract(v_uv * vec2(60.0, 80.0)) - 0.5;
+      float speed = 0.4 + h * 0.6;
+      float life = fract(u_time * speed + h);
+      vec2 emberPos = vec2(0.0, life * 0.4 - 0.2);
+      float ed = distance(lp, emberPos);
+      embers = (1.0 - smoothstep(0.0, 0.15, ed)) * (1.0 - life);
+    }
+  }
+
+  // Compose
+  float charredText = fill;
+  vec3 color = mix(fireCol * heat, vec3(0.05, 0.02, 0.0), charredText);
+  color += vec3(1.0, 0.5, 0.1) * embers * 1.5;
+
+  float alpha = max(charredText, heat * 0.95) + embers;
+  gl_FragColor = vec4(color, clamp(alpha, 0.0, 1.0) * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Sweat 💧 — drips falling from glyph bottoms
+  ====================================================================== -->
+<script id="fs-fx-sweat" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_dripSpeed;     // 0..3
+uniform float u_dripDensity;   // 0..2
+uniform float u_dripLength;    // 0..1
+uniform vec3  u_dripColor;
+uniform float u_glossy;        // 0..1 highlight strength
+
+float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+
+void main() {
+  float sdf = texture2D(u_sdf, v_uv).r;
+  float d = sdf - 0.5;
+  float fill = 1.0 - smoothstep(-0.003, 0.003, d);
+
+  // Drips: sample SDF at columns above (note: v_uv.y inverted in canvas; here drips fall downward in screen)
+  float drips = 0.0;
+  float dripCount = 12.0 * (0.5 + u_dripDensity);
+  for (int i = 0; i < 14; i++) {
+    if (float(i) >= dripCount) break;
+    float fi = float(i) / dripCount;
+    float seed = hash21(vec2(fi, 7.0));
+    float colX = fi + (seed - 0.5) * 0.08;
+    if (abs(v_uv.x - colX) > 0.02) continue;
+
+    // each drip has its own period
+    float period = 2.0 + seed * 3.0;
+    float t = mod(u_time * u_dripSpeed + seed * 10.0, period) / period; // 0..1
+    float dropY = mix(0.55, 0.05, t); // fall down (in flipped y)
+
+    // find the lowest text point in this column (sample SDF along column)
+    float originY = 0.5;
+    for (int s = 0; s < 14; s++) {
+      float sy = 0.45 + float(s) * 0.025;
+      float sd = texture2D(u_sdf, vec2(colX, sy)).r - 0.5;
+      if (sd < 0.0) { originY = sy; }
+    }
+
+    if (v_uv.y > dropY && v_uv.y < originY) {
+      // tail
+      float dx = abs(v_uv.x - colX);
+      float taper = (1.0 - (v_uv.y - dropY) / max(0.001, originY - dropY));
+      float tail = (1.0 - smoothstep(0.0, 0.004 + 0.002 * taper, dx));
+      tail *= step(originY - u_dripLength * 0.4, v_uv.y);
+      drips = max(drips, tail * (1.0 - t * 0.3));
+    }
+    // bead at tip
+    float bd = distance(vec2(v_uv.x, v_uv.y), vec2(colX, dropY));
+    float bead = 1.0 - smoothstep(0.0, 0.012, bd);
+    drips = max(drips, bead * (1.0 - smoothstep(0.85, 1.0, t)));
+  }
+
+  // Surface gloss on the glyph itself — bright streak near top edge
+  float gloss = 0.0;
+  if (fill > 0.5) {
+    // distance to top of glyph (approximated by sdf gradient)
+    float above = texture2D(u_sdf, v_uv + vec2(0.0, 0.012)).r - 0.5;
+    gloss = (1.0 - smoothstep(0.0, 0.04, -d)) * smoothstep(-0.005, 0.02, above) * u_glossy;
+  }
+
+  vec3 wet = mix(u_dripColor * 0.9, vec3(1.0), gloss);
+  vec3 color = mix(vec3(0.0), wet, max(fill, drips));
+  float alpha = max(fill, drips) * u_opacity;
+  gl_FragColor = vec4(color, alpha);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Frost / Ice ❄️ — Voronoi crystals + anisotropic specular
+  Hero shader. Real algorithm:
+    1. Hexagonal-jittered Voronoi cells in SDF coordinates.
+    2. F1 (nearest seed) = polygon mass; F2-F1 = crack distance to nearest neighbor edge.
+    3. Per-cell anisotropic stretch direction encoded in seed hash → makes crystals look directional.
+    4. Branching tendrils via second-octave Voronoi modulating the cell pattern within the band.
+    5. Specular: GGX-ish lobe along edge gradient, mouse-driven view direction → highlights respond to cursor.
+    6. Halo outside glyph that decays with distance, modulated by crystals so it looks like frost spreading on glass.
+  ====================================================================== -->
+<script id="fs-fx-frost" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform vec2 u_mouse;
+uniform float u_opacity;
+uniform float u_crystalDensity; // 0.5..3
+uniform float u_growthRate;     // 0..2 — how far frost creeps outside glyph
+uniform vec3  u_iceColor;
+uniform float u_glint;          // 0..2 — anisotropic specular strength
+uniform float u_frostBleed;     // 0..0.1 — halo intensity
+
+// hash utilities
+vec2 hash22(vec2 p) {
+  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+  return fract(sin(p) * 43758.5453);
+}
+float hash21(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+// Voronoi returning (F1, F2, cellHash, edgeDist)
+// edgeDist is approximated as F2-F1 along the bisector — crack distance.
+vec4 voronoi(vec2 x, float jitter) {
+  vec2 n = floor(x);
+  vec2 f = fract(x);
+  // F1 pass
+  vec2 best = vec2(0.0);
+  float F1 = 8.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 g = vec2(float(i), float(j));
+    vec2 o = hash22(n + g);
+    vec2 r = g + (0.5 + 0.5 * sin(o * 6.2831 + u_time * 0.4)) * jitter - f;
+    float d = dot(r, r);
+    if (d < F1) { F1 = d; best = g; }
+  }
+  // F2 / edge distance — Inigo Quilez bisector trick
+  float F2 = 8.0;
+  for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+    vec2 g = best + vec2(float(i), float(j));
+    vec2 o = hash22(n + g);
+    vec2 r = g + (0.5 + 0.5 * sin(o * 6.2831 + u_time * 0.4)) * jitter - f;
+    if (dot(best - g, best - g) < 0.001) continue;
+    // Bisector projection: distance to plane between current-cell seed and neighbor-cell seed
+    vec2 oBest = hash22(n + best);
+    vec2 rBest = best + (0.5 + 0.5 * sin(oBest * 6.2831 + u_time * 0.4)) * jitter - f;
+    vec2 mid = 0.5 * (rBest + r);
+    vec2 dir = normalize(r - rBest);
+    float d = dot(mid, dir);
+    F2 = min(F2, d);
+  }
+  return vec4(sqrt(F1), F2, hash21(n + best), float(best.x + best.y * 17.0));
+}
+
+void main() {
+  float sdf = texture2D(u_sdf, v_uv).r;
+  float d = sdf - 0.5;
+  float fill = 1.0 - smoothstep(-0.004, 0.004, d);
+
+  // SDF gradient — direction "out" of the glyph, used for orientation + lighting
+  vec2 e = vec2(0.003, 0.0);
+  float dx = texture2D(u_sdf, v_uv + e.xy).r - texture2D(u_sdf, v_uv - e.xy).r;
+  float dy = texture2D(u_sdf, v_uv + e.yx).r - texture2D(u_sdf, v_uv - e.yx).r;
+  vec2 grad = vec2(dx, dy);
+  float gradLen = max(length(grad), 1e-4);
+  vec2 nrm = grad / gradLen;
+  vec2 tan = vec2(-nrm.y, nrm.x);
+
+  // Anisotropic UV — stretch along glyph edge so crystals run parallel to it
+  float aniso = 1.6;
+  vec2 lUV = v_uv * 60.0 * u_crystalDensity;
+  // rotate into edge frame
+  mat2 R = mat2(tan.x, tan.y, nrm.x, nrm.y);
+  vec2 anisoUV = R * lUV;
+  anisoUV.x *= aniso;
+
+  // Primary crystal field
+  vec4 v1 = voronoi(anisoUV, 0.85);
+  // Branching second octave — finer crystals modulating the first
+  vec4 v2 = voronoi(anisoUV * 2.7 + 5.3, 0.7);
+
+  // Crack mask — bright, thin lines on cell borders
+  float crackPrimary = 1.0 - smoothstep(0.0, 0.04, v1.y);
+  float crackBranch  = 1.0 - smoothstep(0.0, 0.025, v2.y);
+  float cracks = max(crackPrimary, crackBranch * 0.7);
+
+  // Per-cell brightness variation
+  float cellShade = 0.55 + 0.45 * v1.z;
+
+  // Inside-glyph: ice body with crystal pattern
+  vec3 ice = u_iceColor;
+  vec3 iceBody = mix(ice * 0.55, ice * 1.05, cellShade);
+  iceBody = mix(iceBody, vec3(1.0), cracks * 0.55);
+
+  // Anisotropic specular highlight: light direction = mouse vector
+  vec2 lightDir = normalize(u_mouse - v_uv + 1e-4);
+  // Highlights run perpendicular to per-cell orientation
+  float cellAngle = v1.z * 6.2831;
+  vec2 cellAxis = vec2(cos(cellAngle), sin(cellAngle));
+  float spec = abs(dot(lightDir, cellAxis));
+  spec = pow(spec, 16.0) * (0.4 + 0.6 * v1.z);
+  // shimmer with time
+  spec *= 0.6 + 0.4 * sin(u_time * 3.0 + v1.w * 7.0);
+  iceBody += vec3(1.0, 1.0, 1.05) * spec * u_glint;
+
+  // Edge rim light — bright frosted bevel along sdf border
+  float rim = (1.0 - smoothstep(0.0, 0.025, abs(d))) * 0.7;
+  iceBody += vec3(1.0) * rim * (0.4 + 0.6 * cellShade) * 0.6;
+
+  // Halo: frost spreads onto the "glass" outside the glyph
+  // density controlled by growthRate, modulated by branch crystals so it looks fractal
+  float spread = 0.04 + 0.18 * u_growthRate;
+  float haloMask = 1.0 - smoothstep(0.0, spread, d);
+  haloMask *= 0.5 + 0.5 * (1.0 - v2.x); // denser near a seed
+  haloMask *= 0.4 + 0.6 * cracks;
+  haloMask = clamp(haloMask, 0.0, 1.0);
+  vec3 haloColor = mix(ice * 0.4, ice, haloMask) + cracks * 0.4 * (1.0 - fill);
+
+  // Compose
+  vec3 color = mix(haloColor, iceBody, fill);
+  float alpha = max(fill, haloMask * (0.4 + u_frostBleed * 8.0));
+
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Smoke 🌫️
+  ====================================================================== -->
+<script id="fs-fx-smoke" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_density;   // 0..2
+uniform float u_drift;     // 0..2
+uniform float u_rise;      // 0..2
+uniform vec3  u_smokeColor;
+
+vec3 mod289_3(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec2 mod289_2(vec2 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec3 permute_(vec3 x){return mod289_3(((x*34.0)+1.0)*x);}
+float snoise(vec2 v){const vec4 C=vec4(0.211324865405187,0.366025403784439,-0.577350269189626,0.024390243902439);vec2 i=floor(v+dot(v,C.yy));vec2 x0=v-i+dot(i,C.xx);vec2 i1=(x0.x>x0.y)?vec2(1.0,0.0):vec2(0.0,1.0);vec4 x12=x0.xyxy+C.xxzz;x12.xy-=i1;i=mod289_2(i);vec3 p=permute_(permute_(i.y+vec3(0.0,i1.y,1.0))+i.x+vec3(0.0,i1.x,1.0));vec3 m=max(0.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.0);m=m*m;m=m*m;vec3 x=2.0*fract(p*C.www)-1.0;vec3 h=abs(x)-0.5;vec3 ox=floor(x+0.5);vec3 a0=x-ox;m*=1.79284291400159-0.85373472095314*(a0*a0+h*h);vec3 g;g.x=a0.x*x0.x+h.x*x0.y;g.yz=a0.yz*x12.xz+h.yz*x12.yw;return 130.0*dot(m,g);}
+float fbm(vec2 p){float v=0.0;float a=0.5;for(int i=0;i<5;i++){v+=a*snoise(p);p*=2.02;a*=0.5;}return v;}
+
+void main() {
+  float t = u_time * 0.4;
+  vec2 uv = v_uv;
+  uv.x += snoise(v_uv * 3.0 + t * u_drift) * 0.04;
+  uv.y -= u_time * 0.05 * u_rise;
+
+  float n = fbm(uv * 4.0 + vec2(t * u_drift, -t * u_rise));
+  float fineN = fbm(uv * 12.0 + vec2(-t, -t * u_rise * 1.5));
+  float smoke = clamp(n * 0.6 + fineN * 0.4 + 0.5, 0.0, 1.0);
+
+  // mask: text emits smoke; intensity falls off above the text
+  float sdf = texture2D(u_sdf, v_uv).r - 0.5;
+  float aboveText = texture2D(u_sdf, vec2(v_uv.x, v_uv.y - 0.15)).r - 0.5;
+  float emitter = 1.0 - smoothstep(-0.02, 0.25, aboveText);
+  emitter = pow(emitter, 1.5);
+
+  float alpha = smoke * emitter * u_density * u_opacity;
+  vec3 color = mix(u_smokeColor * 0.7, u_smokeColor * 1.2, smoke);
+  // text itself fades into smoke
+  float fill = 1.0 - smoothstep(-0.005, 0.005, sdf);
+  alpha = max(alpha, fill * 0.7);
+  color = mix(u_smokeColor * 0.4, color, max(alpha, 0.001));
+
+  gl_FragColor = vec4(color, alpha);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Melt 🌋 — gravity drips that lengthen over time
+  ====================================================================== -->
+<script id="fs-fx-melt" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_gravity;       // 0..2
+uniform float u_viscosity;     // 0.5..3 thickness
+uniform vec3  u_meltColor;
+
+float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+
+void main() {
+  // drip down by sampling SDF higher up + sin warp
+  float t = u_time * 0.3;
+  float colNoise = sin(v_uv.x * 30.0) * 0.5 + sin(v_uv.x * 70.0 + 1.0) * 0.3;
+  float dripAmount = (0.05 + 0.12 * (0.5 + 0.5*colNoise)) * u_gravity * (0.5 + 0.5 * sin(t + v_uv.x * 8.0));
+
+  // sample sdf along a column going upward
+  float bestSdf = 1.0;
+  for (int i = 0; i < 16; i++) {
+    float fi = float(i) / 16.0;
+    float dy = fi * dripAmount;
+    float s = texture2D(u_sdf, vec2(v_uv.x + sin(v_uv.y*40.0+t)*0.003, v_uv.y - dy)).r - 0.5;
+    bestSdf = min(bestSdf, s);
+  }
+  float fill = 1.0 - smoothstep(-0.005, 0.005, bestSdf);
+
+  // bottom highlight — wax catches light at top edge
+  float topHi = texture2D(u_sdf, vec2(v_uv.x, v_uv.y - 0.01)).r - 0.5;
+  float gloss = (1.0 - smoothstep(0.0, 0.03, -bestSdf)) * smoothstep(-0.005, 0.02, topHi);
+
+  vec3 color = mix(u_meltColor * 0.6, u_meltColor, 0.4 + gloss);
+  color += vec3(1.0) * gloss * 0.5;
+  gl_FragColor = vec4(color, fill * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Holographic 🌈
+  ====================================================================== -->
+<script id="fs-fx-holo" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform vec2 u_mouse;
+uniform float u_opacity;
+uniform float u_iridescence;   // 0..2
+uniform float u_scanlines;     // 0..1
+uniform float u_shimmerSpeed;  // 0..3
+
+vec3 hueShift(float h) {
+  vec3 c = vec3(
+    abs(h*6.0 - 3.0) - 1.0,
+    2.0 - abs(h*6.0 - 2.0),
+    2.0 - abs(h*6.0 - 4.0)
+  );
+  return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+  float d = texture2D(u_sdf, v_uv).r - 0.5;
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+
+  // Iridescence based on sdf gradient direction + view (mouse) angle
+  float angle = atan(v_uv.y - u_mouse.y, v_uv.x - u_mouse.x);
+  float h = fract(angle / 6.2831 + d * u_iridescence * 4.0 + u_time * 0.1 * u_shimmerSpeed);
+  vec3 holo = hueShift(h);
+
+  // Sparkle band that sweeps across
+  float sweep = sin((v_uv.x + v_uv.y) * 6.0 - u_time * 2.0 * u_shimmerSpeed);
+  float band = smoothstep(0.85, 1.0, sweep);
+  holo += band * 0.6;
+
+  // Scanlines
+  float sl = 0.5 + 0.5 * sin(v_uv.y * 800.0);
+  holo *= 1.0 - sl * 0.25 * u_scanlines;
+
+  // outline glow
+  float edge = (1.0 - smoothstep(0.0, 0.03, abs(d))) * 0.5;
+
+  vec3 color = mix(holo * 0.5, holo, fill) + holo * edge;
+  float alpha = max(fill, edge);
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Lightning ⚡
+  ====================================================================== -->
+<script id="fs-fx-lightning" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_strikeRate;    // 0..3
+uniform float u_jaggedness;    // 0..3
+uniform vec3  u_boltColor;
+uniform float u_glowRadius;    // 0..0.3
+
+vec3 mod289_3(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec2 mod289_2(vec2 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec3 permute_(vec3 x){return mod289_3(((x*34.0)+1.0)*x);}
+float snoise(vec2 v){const vec4 C=vec4(0.211324865405187,0.366025403784439,-0.577350269189626,0.024390243902439);vec2 i=floor(v+dot(v,C.yy));vec2 x0=v-i+dot(i,C.xx);vec2 i1=(x0.x>x0.y)?vec2(1.0,0.0):vec2(0.0,1.0);vec4 x12=x0.xyxy+C.xxzz;x12.xy-=i1;i=mod289_2(i);vec3 p=permute_(permute_(i.y+vec3(0.0,i1.y,1.0))+i.x+vec3(0.0,i1.x,1.0));vec3 m=max(0.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.0);m=m*m;m=m*m;vec3 x=2.0*fract(p*C.www)-1.0;vec3 h=abs(x)-0.5;vec3 ox=floor(x+0.5);vec3 a0=x-ox;m*=1.79284291400159-0.85373472095314*(a0*a0+h*h);vec3 g;g.x=a0.x*x0.x+h.x*x0.y;g.yz=a0.yz*x12.xz+h.yz*x12.yw;return 130.0*dot(m,g);}
+
+void main() {
+  float d = texture2D(u_sdf, v_uv).r - 0.5;
+
+  // Strike timing — global flashes
+  float strike = floor(u_time * (0.5 + u_strikeRate));
+  float seed = fract(sin(strike * 12.9898) * 43758.5453);
+  float phase = fract(u_time * (0.5 + u_strikeRate));
+  float flash = exp(-phase * 8.0) * step(0.4, seed);
+
+  // Jagged distortion of sdf using high-freq noise
+  float jag = snoise(v_uv * (40.0 + 30.0 * u_jaggedness) + seed * 50.0) * 0.012 * u_jaggedness;
+  float dJ = texture2D(u_sdf, v_uv + vec2(jag, jag*0.6)).r - 0.5;
+
+  // The bolt = thin stroke of jagged sdf
+  float boltCore = 1.0 - smoothstep(0.0, 0.005, abs(dJ));
+  float boltGlow = 1.0 - smoothstep(0.0, u_glowRadius, abs(dJ));
+  boltGlow = pow(boltGlow, 2.0);
+
+  // Constant low residual + flash burst
+  float intensity = 0.15 + flash * 1.0;
+  vec3 color = u_boltColor * (boltGlow * intensity + boltCore);
+  color += vec3(1.0) * boltCore * intensity;
+
+  // Background dim flash fill
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+  color += u_boltColor * fill * 0.05;
+
+  float alpha = max(boltGlow * intensity, fill * 0.05);
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Vines / Mold 🌿
+  ====================================================================== -->
+<script id="fs-fx-vines" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_growth;        // 0..1 progress (animates)
+uniform float u_thickness;     // 0..1
+uniform vec3  u_vineColor;
+uniform vec3  u_leafColor;
+uniform float u_density;       // 0..2
+
+vec3 mod289_3(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec2 mod289_2(vec2 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec3 permute_(vec3 x){return mod289_3(((x*34.0)+1.0)*x);}
+float snoise(vec2 v){const vec4 C=vec4(0.211324865405187,0.366025403784439,-0.577350269189626,0.024390243902439);vec2 i=floor(v+dot(v,C.yy));vec2 x0=v-i+dot(i,C.xx);vec2 i1=(x0.x>x0.y)?vec2(1.0,0.0):vec2(0.0,1.0);vec4 x12=x0.xyxy+C.xxzz;x12.xy-=i1;i=mod289_2(i);vec3 p=permute_(permute_(i.y+vec3(0.0,i1.y,1.0))+i.x+vec3(0.0,i1.x,1.0));vec3 m=max(0.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.0);m=m*m;m=m*m;vec3 x=2.0*fract(p*C.www)-1.0;vec3 h=abs(x)-0.5;vec3 ox=floor(x+0.5);vec3 a0=x-ox;m*=1.79284291400159-0.85373472095314*(a0*a0+h*h);vec3 g;g.x=a0.x*x0.x+h.x*x0.y;g.yz=a0.yz*x12.xz+h.yz*x12.yw;return 130.0*dot(m,g);}
+
+void main() {
+  float sdf = texture2D(u_sdf, v_uv).r;
+  float d = sdf - 0.5;
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+
+  // grow factor: animate growth based on time + per-pixel noise
+  float growProgress = clamp(u_growth + 0.4 * sin(u_time * 0.4) * 0.0 + u_time * 0.05, 0.0, 1.0);
+  float growthFront = mix(-0.25, 0.0, growProgress);
+
+  // vines = warped sinusoidal pattern around skeleton of text
+  float n = snoise(v_uv * 8.0);
+  float twist = sin(d * 60.0 + n * 4.0 + u_time * 0.3) * 0.5 + 0.5;
+  float vine = 1.0 - smoothstep(0.4 - u_thickness * 0.08, 0.5, twist);
+
+  // contains to band near text edge
+  float band = (1.0 - smoothstep(0.0, 0.06, abs(d - 0.0))) * step(d, growthFront);
+  vine *= band * (0.5 + u_density);
+
+  // leaves: small dots offset from vine
+  float leafN = snoise(v_uv * 24.0);
+  float leaves = smoothstep(0.7, 0.8, leafN) * vine;
+
+  vec3 color = mix(u_vineColor, u_leafColor, leaves);
+  float alpha = max(fill * 0.1, vine);
+  alpha = clamp(alpha, 0.0, 1.0);
+
+  // also keep the original glyph as faint shadow
+  alpha = max(alpha, fill * 0.5);
+  color = mix(vec3(0.05, 0.08, 0.04), color, alpha);
+
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Rust / Decay 🦠
+  ====================================================================== -->
+<script id="fs-fx-rust" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_decay;         // 0..1 amount eaten away
+uniform float u_grain;         // 0..3
+uniform vec3  u_baseColor;
+uniform vec3  u_rustColor;
+
+vec3 mod289_3(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec2 mod289_2(vec2 x){return x-floor(x*(1.0/289.0))*289.0;}
+vec3 permute_(vec3 x){return mod289_3(((x*34.0)+1.0)*x);}
+float snoise(vec2 v){const vec4 C=vec4(0.211324865405187,0.366025403784439,-0.577350269189626,0.024390243902439);vec2 i=floor(v+dot(v,C.yy));vec2 x0=v-i+dot(i,C.xx);vec2 i1=(x0.x>x0.y)?vec2(1.0,0.0):vec2(0.0,1.0);vec4 x12=x0.xyxy+C.xxzz;x12.xy-=i1;i=mod289_2(i);vec3 p=permute_(permute_(i.y+vec3(0.0,i1.y,1.0))+i.x+vec3(0.0,i1.x,1.0));vec3 m=max(0.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.0);m=m*m;m=m*m;vec3 x=2.0*fract(p*C.www)-1.0;vec3 h=abs(x)-0.5;vec3 ox=floor(x+0.5);vec3 a0=x-ox;m*=1.79284291400159-0.85373472095314*(a0*a0+h*h);vec3 g;g.x=a0.x*x0.x+h.x*x0.y;g.yz=a0.yz*x12.xz+h.yz*x12.yw;return 130.0*dot(m,g);}
+float fbm(vec2 p){float v=0.0;float a=0.5;for(int i=0;i<5;i++){v+=a*snoise(p);p*=2.02;a*=0.5;}return v;}
+
+void main() {
+  float sdf = texture2D(u_sdf, v_uv).r;
+  float d = sdf - 0.5;
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+
+  float n = fbm(v_uv * (4.0 + u_grain * 4.0) + u_time * 0.02);
+  float fine = fbm(v_uv * 20.0) * 0.5;
+  float decayMask = step(n, u_decay);
+  float patina = clamp(n + fine * 0.3, 0.0, 1.0);
+
+  // Holes eaten — fill * (1 - decayMask near edges)
+  float edgeBias = 1.0 - smoothstep(-0.04, 0.0, d);
+  float holes = decayMask * edgeBias;
+
+  vec3 color = mix(u_baseColor, u_rustColor, patina);
+  // dark pits in holes
+  color = mix(color, vec3(0.05, 0.03, 0.02), holes);
+
+  float alpha = fill * (1.0 - holes * 0.85);
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: CRT / Glitch 📺 — Hero shader
+  Real algorithm:
+    1. Barrel distortion via radial UV + corner vignette + screen-edge alpha clip.
+    2. Glitch slip lines + scanline-jitter noise (mostly toward edges).
+    3. RGB phosphor shadow-mask: each output pixel sits in one of 3 vertical
+       stripes (R/G/B) at a controllable physical pitch (pixels per stripe).
+       Horizontal gap between stripes = matrix mask. Vertical gap every 2 lines
+       simulates aperture grille slot pitch.
+    4. Per-channel chromatic delay: R/G/B each sample SDF at slightly offset
+       UV + slightly offset time so motion smears horizontally — real CRTs
+       had this from the electron-gun convergence error.
+    5. Rolling scanline brightness wave drifting slowly upward (~1Hz),
+       plus high-freq scanline modulation.
+    6. Phosphor bloom: bright pixels glow into neighbors via a cheap 4-tap
+       wide blur of the green channel.
+  ====================================================================== -->
+<script id="fs-fx-crt" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform vec2 u_resolution;
+uniform float u_opacity;
+uniform float u_chroma;        // 0..0.05  rgb separation
+uniform float u_scanline;      // 0..1     scanline strength
+uniform float u_glitchFreq;    // 0..3     slip / noise rate
+uniform float u_curvature;     // 0..0.5   barrel + vignette
+
+float hash11(float p){p=fract(p*0.1031);p*=p+33.33;p*=p+p;return fract(p);}
+float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+
+float sampleGlyph(vec2 uv) {
+  float d = texture2D(u_sdf, uv).r - 0.5;
+  return 1.0 - smoothstep(-0.004, 0.004, d);
+}
+
+void main() {
+  // ---------- Barrel distortion ----------
+  vec2 uv = v_uv;
+  vec2 cc = uv - 0.5;
+  float r2 = dot(cc, cc);
+  uv += cc * r2 * u_curvature * 1.2;
+
+  // Off-screen mask (curvature pushes some texels out of [0,1])
+  float screenMask = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
+
+  // ---------- Glitch slip + line noise ----------
+  // Slip rate quantizes to ~12fps "video frames"
+  float slipFrame = floor(u_time * (1.5 + u_glitchFreq * 6.0));
+  float scanY = floor(uv.y * 60.0);
+  float lineHash = hash11(slipFrame * 13.7 + scanY);
+  float slip = (lineHash > 0.95) ? (lineHash - 0.5) * 0.04 * u_glitchFreq : 0.0;
+  // Edge noise — stronger near top/bottom of screen
+  float edgeProx = pow(1.0 - 4.0 * uv.y * (1.0 - uv.y), 2.0);
+  slip += (hash11(slipFrame + scanY * 7.0) - 0.5) * 0.004 * u_glitchFreq * edgeProx;
+  uv.x += slip;
+
+  // ---------- Per-channel chroma delay ----------
+  // Convergence error: each gun lands slightly different
+  // Add tiny temporal offset on the R channel (lag of one slip-frame)
+  vec2 rOff = vec2( u_chroma, u_chroma * 0.3);
+  vec2 bOff = vec2(-u_chroma, -u_chroma * 0.3);
+  // R lags slightly behind motion: sample with x-delay matching previous slip
+  float rPrev = (lineHash > 0.95) ? (lineHash - 0.5) * 0.04 * u_glitchFreq * 0.6 : 0.0;
+  float gR = sampleGlyph(uv + rOff + vec2(rPrev, 0.0));
+  float gG = sampleGlyph(uv);
+  float gB = sampleGlyph(uv + bOff);
+
+  vec3 lum = vec3(gR, gG, gB);
+
+  // ---------- Phosphor shadow mask ----------
+  // Stripe pitch in pixels. Smaller = finer mask (high-res CRT), larger = chunky.
+  float stripePitch = 3.0;
+  float pixX = uv.x * u_resolution.x;
+  float pixY = uv.y * u_resolution.y;
+  float stripeIdx = mod(floor(pixX / stripePitch), 3.0);
+  vec3 stripe = vec3(0.0);
+  if (stripeIdx < 0.5)      stripe = vec3(1.10, 0.10, 0.10);
+  else if (stripeIdx < 1.5) stripe = vec3(0.10, 1.10, 0.20);
+  else                       stripe = vec3(0.10, 0.20, 1.10);
+  // sub-stripe horizontal gap
+  float subPos = fract(pixX / stripePitch);
+  float gap = smoothstep(0.85, 1.0, subPos) + smoothstep(0.15, 0.0, subPos);
+  stripe *= 1.0 - 0.7 * gap;
+  // aperture grille — every 2 scanlines a thin black line
+  float vGap = smoothstep(0.85, 1.0, fract(pixY / 2.0));
+  stripe *= 1.0 - 0.6 * vGap;
+
+  // Apply mask: each phosphor lights up by the matching channel
+  vec3 phosph = lum * stripe;
+
+  // ---------- Phosphor bloom (cheap 4-tap green halo) ----------
+  float bloomTaps = 0.0;
+  for (int i = 0; i < 4; i++) {
+    float a = 6.2831 * float(i) / 4.0;
+    vec2 off = vec2(cos(a), sin(a)) * 0.004;
+    bloomTaps += sampleGlyph(uv + off);
+  }
+  bloomTaps *= 0.25;
+  vec3 bloom = vec3(0.18, 0.34, 0.20) * bloomTaps * 1.2;
+
+  vec3 color = phosph + bloom;
+
+  // ---------- Rolling brightness wave ----------
+  float rollSpeed = 0.18;
+  float wavePos = fract(uv.y - u_time * rollSpeed);
+  float wave = exp(-pow((wavePos - 0.5) * 5.0, 2.0)) * 0.35;
+  color *= 1.0 + wave;
+
+  // ---------- Per-line scanlines (high-freq) ----------
+  float sl = 0.5 + 0.5 * sin(uv.y * u_resolution.y * 1.5);
+  color *= 1.0 - sl * 0.4 * u_scanline;
+
+  // ---------- Vignette ----------
+  float vig = 1.0 - r2 * (1.6 + u_curvature * 1.2);
+  color *= max(vig, 0.0);
+
+  // ---------- Glitch overlay: occasional snow ----------
+  if (lineHash > 0.985) {
+    float snow = hash21(uv * 200.0 + slipFrame);
+    color += vec3(snow) * 0.35 * u_glitchFreq;
+  }
+
+  // Final alpha — anywhere a phosphor is lit
+  float alpha = max(max(color.r, color.g), color.b);
+  alpha = clamp(alpha * 1.4, 0.0, 1.0);
+
+  // Outside curved screen: black with hard edge
+  alpha *= screenMask;
+  color *= screenMask;
+
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: ASCII ▓
+  ====================================================================== -->
+<script id="fs-fx-ascii" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_cellSize;      // 60..200
+uniform vec3  u_color;
+uniform float u_animate;       // 0..1
+
+float charPattern(int idx, vec2 p) {
+  // p in 0..1
+  // 5 levels: . : ░ ▒ █
+  if (idx == 0) return 0.0;
+  if (idx == 1) {
+    // dot
+    return (1.0 - smoothstep(0.0, 0.18, distance(p, vec2(0.5, 0.6))));
+  }
+  if (idx == 2) {
+    // colon
+    float a = 1.0 - smoothstep(0.0, 0.13, distance(p, vec2(0.5, 0.35)));
+    float b = 1.0 - smoothstep(0.0, 0.13, distance(p, vec2(0.5, 0.7)));
+    return max(a, b);
+  }
+  if (idx == 3) {
+    // dither
+    vec2 g = floor(p * 4.0);
+    return mod(g.x + g.y, 2.0);
+  }
+  if (idx == 4) {
+    // plus
+    float a = step(abs(p.x - 0.5), 0.12);
+    float b = step(abs(p.y - 0.5), 0.12);
+    return max(a, b);
+  }
+  // full block
+  return 1.0;
+}
+
+void main() {
+  vec2 cells = vec2(u_cellSize, u_cellSize * 0.5);
+  vec2 cellUV = floor(v_uv * cells) / cells + 0.5 / cells;
+  float val = texture2D(u_sdf, cellUV).r;
+  float d = val - 0.5;
+  float fill = clamp((-d) * 6.0 + 0.5, 0.0, 1.0);
+  // animate progressive reveal
+  float reveal = fract(u_time * 0.2 * u_animate + cellUV.x * 0.5 + cellUV.y * 0.3);
+  fill *= step(reveal, fill + 0.3);
+
+  int idx = int(floor(fill * 5.999));
+  vec2 sub = fract(v_uv * cells);
+  float c = charPattern(idx, sub);
+
+  gl_FragColor = vec4(u_color * c * fill, c * fill * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Halftone ⚙️
+  ====================================================================== -->
+<script id="fs-fx-halftone" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_dotSize;       // 50..300
+uniform float u_angle;         // radians
+uniform vec3  u_dotColor;
+uniform vec3  u_bgColor;
+uniform float u_rotate;        // animate rotation
+
+void main() {
+  float ang = u_angle + u_time * 0.05 * u_rotate;
+  vec2 uv = v_uv - 0.5;
+  uv = mat2(cos(ang), -sin(ang), sin(ang), cos(ang)) * uv;
+  uv += 0.5;
+
+  float d = texture2D(u_sdf, v_uv).r - 0.5;
+  float fill = 1.0 - smoothstep(-0.02, 0.05, d);
+
+  vec2 cells = vec2(u_dotSize);
+  vec2 cellUV = fract(uv * cells) - 0.5;
+  float dist = length(cellUV);
+  float dotR = fill * 0.55;
+  float dot = 1.0 - smoothstep(dotR - 0.05, dotR, dist);
+
+  // outside text — small filler dots
+  float bgDot = (1.0 - smoothstep(0.05, 0.07, dist)) * 0.0;
+
+  vec3 color = mix(u_bgColor, u_dotColor, max(dot, bgDot));
+  float alpha = max(dot, bgDot * 0.0);
+  // include faint bg
+  alpha = max(alpha, fill * 0.0);
+
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Jelly / Wobble 〰️
+  ====================================================================== -->
+<script id="fs-fx-jelly" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_squish;        // 0..2
+uniform float u_wobbleSpeed;   // 0..5
+uniform vec3  u_color;
+uniform float u_squashAmount;  // 0..0.3
+
+void main() {
+  vec2 uv = v_uv - 0.5;
+  // squash and stretch
+  float s = sin(u_time * u_wobbleSpeed) * u_squashAmount;
+  uv.x /= 1.0 + s;
+  uv.y /= 1.0 - s;
+
+  // ripple
+  float ripple = sin(uv.y * 30.0 + u_time * u_wobbleSpeed * 2.0) * 0.005 * u_squish;
+  uv.x += ripple;
+  uv += 0.5;
+
+  float d = texture2D(u_sdf, uv).r - 0.5;
+  float fill = 1.0 - smoothstep(-0.005, 0.01, d);
+  // gloss highlight that bobs
+  float gloss = smoothstep(0.0, 0.02, -d) * smoothstep(0.4, 0.55, uv.y - sin(u_time * u_wobbleSpeed) * 0.05);
+
+  vec3 color = mix(u_color * 0.7, u_color, 1.0);
+  color += vec3(1.0) * gloss * 0.6;
+
+  gl_FragColor = vec4(color, fill * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Chromatic Aberration (kept simple)
+  ====================================================================== -->
+<script id="fs-fx-chroma" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform float u_split;   // 0..0.05
+uniform float u_drift;   // 0..3 sweep speed
+void main() {
+  float ang = u_time * u_drift;
+  vec2 dir = vec2(cos(ang), sin(ang)) * u_split;
+  float r = texture2D(u_sdf, v_uv + dir).r - 0.5;
+  float g = texture2D(u_sdf, v_uv).r - 0.5;
+  float b = texture2D(u_sdf, v_uv - dir).r - 0.5;
+  vec3 c = vec3(
+    1.0 - smoothstep(-0.005, 0.005, r),
+    1.0 - smoothstep(-0.005, 0.005, g),
+    1.0 - smoothstep(-0.005, 0.005, b));
+  float a = max(max(c.r, c.g), c.b);
+  gl_FragColor = vec4(c, a * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Magnet 🧲 — pull/push around mouse
+  ====================================================================== -->
+<script id="fs-fx-magnet" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform vec2 u_mouse;
+uniform float u_opacity;
+uniform float u_strength;  // -2..2 negative = repel
+uniform float u_radius;    // 0.05..1
+uniform vec3  u_color;
+void main() {
+  vec2 toMouse = v_uv - u_mouse;
+  float dist = length(toMouse);
+  float falloff = exp(-dist * dist / (u_radius * u_radius));
+  vec2 warp = -normalize(toMouse + 0.0001) * falloff * u_strength * 0.06;
+  float d = texture2D(u_sdf, v_uv + warp).r - 0.5;
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+  vec3 color = mix(u_color, vec3(1.0, 0.6, 0.0), falloff);
+  gl_FragColor = vec4(color, fill * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Outline ▢
+  ====================================================================== -->
+<script id="fs-fx-outline" type="x-shader/x-fragment">
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform vec3 u_color;
+uniform float u_width;
+uniform float u_dash;   // 0..1
+void main() {
+  float d = texture2D(u_sdf, v_uv).r - 0.5;
+  float w = u_width;
+  float inner = smoothstep(-w - 0.005, -w, d);
+  float outer = 1.0 - smoothstep(w, w + 0.005, d);
+  float stroke = inner * outer;
+  // dash pattern along v_uv arc length proxy
+  float pattern = step(0.5, fract(u_time * 0.3 + (v_uv.x + v_uv.y) * 30.0));
+  stroke *= mix(1.0, pattern, u_dash);
+  gl_FragColor = vec4(u_color, stroke * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Glow ✨
+  ====================================================================== -->
+<script id="fs-fx-glow" type="x-shader/x-fragment">
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform vec3 u_color;
+uniform float u_radius;
+uniform float u_pulseSpeed;
+uniform float u_intensity;
+void main() {
+  float d = texture2D(u_sdf, v_uv).r - 0.5;
+  float pulse = 1.0 + 0.25 * sin(u_time * u_pulseSpeed);
+  float r = u_radius * pulse;
+  float fill = 1.0 - smoothstep(-0.005, 0.005, d);
+  float glow = pow(1.0 - smoothstep(0.0, r, d), 2.0) * u_intensity;
+  vec3 color = u_color * glow + vec3(1.0) * fill;
+  float alpha = max(fill, glow * 0.85);
+  gl_FragColor = vec4(color, alpha * u_opacity);
+}
+</script>
+
+<!-- ======================================================================
+  EFFECT: Drop shadow
+  ====================================================================== -->
+<script id="fs-fx-shadow" type="x-shader/x-fragment">
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_sdf;
+uniform float u_time;
+uniform float u_opacity;
+uniform vec3 u_color;
+uniform float u_offsetX;
+uniform float u_offsetY;
+uniform float u_blur;
+void main() {
+  vec2 sUV = v_uv - vec2(u_offsetX, u_offsetY);
+  float sd = texture2D(u_sdf, sUV).r - 0.5;
+  float shadow = 1.0 - smoothstep(-u_blur, u_blur*0.5, sd);
+  gl_FragColor = vec4(u_color, shadow * u_opacity);
+}
+</script>
